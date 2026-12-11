@@ -195,3 +195,64 @@ keep).
 existing port, gated on the smoke test above. **Live-session delivery: go on
 the channel**, conditional on plan items 2; resume is explicitly not the
 mechanism for live sessions.
+
+## Appendix: epic workflowd-udrq findings recorded on the beads
+
+Written to the Beads during this spike (2026-12-11) and mirrored here because
+`bd dolt push` was refused from the spike's environment (HTTP 403 on the
+authenticated upload lane); re-sync from a credentialed machine re-publishes
+the notes, and this appendix is the durable copy meanwhile.
+
+**udrq.2 (typed failure reasons) — root causes on `main`:**
+
+1. 401/`token_revoked` is unclassifiable: `ProviderFailure.reason` has only
+   `model_at_capacity | provider_rate_limited` (`src/provider-failure.ts:3-6`).
+2. The resident preflight discards the cause — any failure becomes
+   `cli_unusable` / "resident Codex app-server unavailable"
+   (`src/resident/service.ts:855-870`), mapped to `executor_unavailable`
+   (`agent-run-ingress.ts:904-915`); the host-socket path drops exit code and
+   stderr the same way (`src/agent-host/client.ts:350-367`). Neither
+   `codex login status` nor `account/read(refreshToken: false)` can see a
+   revoked token, so the catalog still reads `available`.
+3. `resident_turn_failed` with no cause: `finish()` defaults the diagnostic
+   (`src/resident/service.ts:344-375`); the 20-minute stall path at `:778`
+   (the stuck-Storybook case) records only an `uncertain` inbox marker,
+   never the word "stalled"; diagnostics are recorded only when the run is
+   `verified` (`:359-368`).
+4. Resident app-server stderr is never captured (`stderr: "ignore"`,
+   `src/resident/process.ts:52`; transient units go to journald unread).
+5. `final_message` has no table column (it lives in the `resident_inbox`
+   JSON, first terminal write wins); on any turn error it is overwritten by
+   a 512-byte redacted error preview (`src/kernel/agent-run-cli.ts:548`,
+   `src/resident/service.ts:446-450`). Suggested shape: a typed reason union
+   at the three mapping points, a short evidence excerpt plus
+   `final_message_ref` always, and the error preview moved to `diagnostic`
+   instead of replacing the agent's message.
+
+**udrq.3 (resident CI subscription 403s) — residue after PR #101:** the
+shutdown is half-finished. `README.md:408` still tells workers to register
+with `subscribe_to_event` / `subscribe.ts`, and launch still injects
+`WORKFLOWD_CODEX_RESIDENT_SOCKET` + `WORKFLOWD_RUN_ID` into every worker
+environment (`src/resident/service.ts:213-217`, forwarded by
+`src/agent-host/client.ts:331-332`), so the disabled surface stays reachable
+and every refusal collapses to a bare `{"status":403}`
+(`src/worker-identity/peer.ts:117-118`). New OpenCode runs can never pass:
+`prepare()` attaches with a null `capability_hash`
+(`src/resident/opencode.ts:54-68`) and `WORKFLOWD_SUBSCRIPTION_CAPABILITY` is
+never set. Either stop injecting the socket variables and fix `README.md:408`,
+or return a typed refusal naming the cause.
+
+**udrq.4 (serialise shared writes) — design options:** nothing in the daemon
+serialises shared remote writes, and no code knows workers run `bd dolt push`
+(the instruction lives only in the rpi-\* skills and `AGENTS.md`, so ~10
+concurrent stage-end pushes is the designed outcome). Host-local locks cannot
+cover leased Actions runners or remote NATS hosts. Best-fit primitives:
+`sandbox_lease_operations` + `withOperation`
+(`src/sandbox/migration.ts:50-97`, `src/sandbox/store.ts:97-205`) — a durable,
+expiring, generation-fenced per-key owner — keyed per `(repository, ref)`;
+and the sealed-result push pattern (`src/kernel/sealed-result.ts:1346-1385`),
+where workers hand the push to the daemon (as sandboxes already must: gateway
+git is upload-pack only, `docs/capability-gateway.md:52-66`) rather than
+locking around their own push. Recommendation: a daemon-owned per-remote push
+queue (Beads first), exposed over MCP and the capability-gateway run routes,
+with the mint flock kept only for out-of-band humans.
